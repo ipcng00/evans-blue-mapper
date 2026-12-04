@@ -129,7 +129,7 @@ Code comments are partly in Korean.
 
 ## Citation
 
-Cho SJ, Kim S, Yeon S, Kang N, Choi KH, Kang SY, Kim HY, Ryu Y. Standardized mapping of Evans blue extravasation spots: contour-based template registration and semi-automated detection. *Integrative Medicine Research* (submitted).
+Cho SJ, Kang N, Kim S, Yeon S, Choi KH, Kang SY, Kim HY, Ryu Y. Outline-based template registration places Evans blue-labeled neurogenic inflammatory spots from heterogeneous rat skin photographs in a common coordinate system. *Scientific Reports* (submitted).
 
 Software DOI: [10.5281/zenodo.24026503](https://doi.org/10.5281/zenodo.24026503) (Zenodo).
 
