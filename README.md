@@ -50,7 +50,7 @@ mapping data/
 | Program | Purpose |
 |---|---|
 | `python limb_template_gui.py` | Build a template from selected photographs and edit its outline (drag, add or delete control points). |
-| `python limb_mapping_gui.py` | Register a folder of photographs, adjust the spot threshold with a slider, correct spots by clicking (left click adds, right click removes) and save spot tables and frequency maps. |
+| `python limb_mapping_gui.py` | Register a folder of photographs, choose the detection method, adjust the spot threshold with a slider, correct spots by clicking (left click adds, right click removes) and save spot tables and frequency maps. |
 | `python validation_annotate_gui.py` | Blinded manual annotation of anatomical landmarks and spot centers on the original photographs, for validation. |
 
 The interfaces are available in English and Korean: choose **Language** in the menu bar, or start with `--lang en` / `--lang ko`. Text inside plots and saved figures is always in English.
@@ -64,7 +64,19 @@ python limb_mapping.py template --view palmar --dtw
 
 # register all photographs of one folder and detect spots with the adaptive threshold
 python limb_mapping.py register --folder "mapping data/C6/palmar" --view palmar --k-mad 4
+
+# same, but detect spot centres (local maxima) instead of regions above the threshold
+python limb_mapping.py register --folder "mapping data/C6/palmar" --view palmar --method peak
 ```
+
+### Spot detection methods
+
+| Method | How spots are found | Settings (defaults) |
+|---|---|---|
+| `component` (default) | Pixels whose blue index (B − max(R,G)) exceeds the adaptive threshold (tissue median + k·MAD, at least 35) are grouped into connected regions; each region is one spot, located at its centroid. | k = 4, minimum spot size 6 px (GUI) |
+| `peak` | The blue index is smoothed within the tissue (Gaussian σ = 4 px) and each local maximum above the adaptive threshold (median + k·MAD of the smoothed map) that is at least the minimum spacing away from a stronger one is one spot. A small region (radius ≤ 5 px) is kept around each spot for display, manual correction and the frequency map. | k = 1.5, minimum spacing 12 px |
+
+The `peak` settings were chosen on the 60 validation photographs against two blinded raters' spot centres. Under leave-one-spinal-segment-out cross-validation it raised one-to-one agreement with the raters (F1 at 6 px) from about 0.25 to 0.39 and count agreement (ICC) from about 0.15 to 0.35–0.41, but both remained well below rater–rater agreement (F1 0.54, ICC 0.82), so manual review is still required (`paper_peak_detection.py`). The constants are `PEAK_SIGMA`, `PEAK_K`, `PEAK_MIN_DIST` and `PEAK_RADIUS` in `limb_mapping.py`.
 
 ### Output
 
@@ -74,7 +86,7 @@ Results are written to `<view folder>_registered/` next to the input folder:
 |---|---|
 | `*_registered.png` | Photograph warped to template coordinates |
 | `*_bluemask.png`, `*_bluedots.png` | Detected spot mask and overview |
-| `blue_dots.csv` | One row per spot: template coordinates (`x_tpl`, `y_tpl`), coordinates relative to the limb axis (`x_rel`, `y_rel`), grid cell (column letter and row number of the 50-pixel grid), original-image coordinates, area, mean blue index and source (automatic or manual) |
+| `blue_dots.csv` | One row per spot: detection method and settings (`method`, `threshold`, `min_area` or `min_dist`), template coordinates (`x_tpl`, `y_tpl`), coordinates relative to the limb axis (`x_rel`, `y_rel`), grid cell (column letter and row number of the 50-pixel grid), original-image coordinates, area, mean blue index and source (automatic or manual) |
 | `summary.csv` | One row per photograph: registration Dice, threshold, number of spots |
 | `_blue_frequency_map.png`, `blue_frequency.npy` | Fraction of animals with a spot at each template location |
 

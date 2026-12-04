@@ -54,7 +54,8 @@ class App:
         self.names = []
         self.regs = {}          # 사진 이름 -> 정합 결과
         self.cache = {}         # 사진 이름 -> (파란색 지수, 조직 영역)  임계값 바꿀 때 재사용
-        self.saved = {}         # 사진 이름 -> 저장한 결과 (threshold, min_area, blue, dots)
+        self.pcache = {}        # 사진 이름 -> 점 중심 검출용 지도 (peak 방식일 때만)
+        self.saved = {}         # 사진 이름 -> 저장한 결과 (method, threshold, min_area, min_dist, blue, dots)
         self.edits = {}         # 사진 이름 -> 수동 수정 {"add": 마스크, "rem": 마스크, "hist": 되돌리기용}
         self.flips = set()
         self.idx = 0
@@ -67,6 +68,7 @@ class App:
         root.rowconfigure(0, weight=1, uniform="r")
         root.rowconfigure(1, weight=1, uniform="r")
         self._build_controls()
+        self._sync_method_widgets()
         self._build_original()
         self.fig_reg, self.ax_reg, self.cv_reg = self._make_panel(1, 0, T("정합된 사진 + 공통 템플릿", "Registered photograph + common template"))
         self.fig_dot, self.ax_dot, self.cv_dot = self._make_panel(
@@ -119,6 +121,15 @@ class App:
         ttk.Separator(f).grid(row=r, column=0, columnspan=4, sticky="ew", pady=5)
         r += 1
 
+        ttk.Label(f, text=T("검출 방식", "Detection method")).grid(row=r, column=0, sticky="w", padx=4)
+        mf0 = ttk.Frame(f)
+        mf0.grid(row=r, column=1, columnspan=3, sticky="w")
+        self.var_method = tk.StringVar(value=LM.DOT_METHOD)
+        for val, ko, en in (("component", "덩어리 (임계값 위 영역)", "Regions above threshold"),
+                            ("peak", "점 중심 (국소 최대)", "Spot centres (local maxima)")):
+            ttk.Radiobutton(mf0, text=T(ko, en), value=val, variable=self.var_method,
+                            command=self.change_method).pack(side="left", padx=(2, 10))
+        r += 1
         ttk.Label(f, text=T("파란 점 임계값\n(낮을수록 민감)", "Blue-spot threshold\n(lower = more sensitive)")).grid(row=r, column=0, sticky="w", padx=4)
         self.var_thr = tk.DoubleVar(value=40)
         self.scl_thr = ttk.Scale(f, from_=0, to=150, variable=self.var_thr, command=lambda e: self.schedule_redraw())
@@ -129,8 +140,8 @@ class App:
         ttk.Label(f, text=T("자동 임계값 k", "Adaptive threshold k")).grid(row=r, column=0, sticky="w", padx=4)
         kf = ttk.Frame(f)
         kf.grid(row=r, column=1, columnspan=3, sticky="w")
-        self.var_k = tk.DoubleVar(value=4.0)
-        ttk.Spinbox(kf, from_=1, to=10, increment=0.5, textvariable=self.var_k, width=6).pack(side="left", padx=2)
+        self.var_k = tk.DoubleVar(value=LM.default_k())
+        ttk.Spinbox(kf, from_=0.5, to=10, increment=0.5, textvariable=self.var_k, width=6).pack(side="left", padx=2)
         ttk.Button(kf, text=T("자동값 적용", "Apply adaptive"), command=self.apply_auto).pack(side="left", padx=4)
         ttk.Label(kf, text=T("(배경 중앙값 + k×MAD)", "(background median + k×MAD)"), foreground="gray").pack(side="left")
         r += 1
@@ -140,9 +151,19 @@ class App:
                         variable=self.var_auto_next).grid(row=r, column=0, columnspan=4, sticky="w", padx=4)
         r += 1
         ttk.Label(f, text=T("최소 점 크기 (px)", "Minimum spot size (px)")).grid(row=r, column=0, sticky="w", padx=4)
+        szf = ttk.Frame(f)
+        szf.grid(row=r, column=1, columnspan=3, sticky="w")
         self.var_minarea = tk.IntVar(value=6)
-        ttk.Spinbox(f, from_=1, to=200, increment=1, textvariable=self.var_minarea, width=6,
-                    command=self.schedule_redraw).grid(row=r, column=1, sticky="w", padx=4)
+        self.spn_minarea = ttk.Spinbox(szf, from_=1, to=200, increment=1, textvariable=self.var_minarea, width=6,
+                                       command=self.schedule_redraw)
+        self.spn_minarea.pack(side="left", padx=2)
+        ttk.Label(szf, text=T("점 사이 최소 거리 (px, 점 중심 방식)", "Minimum spot spacing (px, spot-centre method)")).pack(side="left", padx=(12, 2))
+        self.var_mindist = tk.IntVar(value=LM.PEAK_MIN_DIST)
+        self.spn_mindist = ttk.Spinbox(szf, from_=2, to=60, increment=1, textvariable=self.var_mindist, width=5,
+                                       command=self.schedule_redraw)
+        self.spn_mindist.pack(side="left", padx=2)
+        self.spn_minarea.bind("<Return>", lambda e: self.schedule_redraw())
+        self.spn_mindist.bind("<Return>", lambda e: self.schedule_redraw())
         r += 1
         cf = ttk.Frame(f)
         cf.grid(row=r, column=0, columnspan=4, sticky="w", padx=4)
@@ -282,7 +303,7 @@ class App:
         self.names = LM.list_images(self.folder)
         self.out_dir = LM.registered_dir(self.folder)
         os.makedirs(self.out_dir, exist_ok=True)
-        self.regs, self.cache, self.saved, self.edits = {}, {}, {}, {}
+        self.regs, self.cache, self.pcache, self.saved, self.edits = {}, {}, {}, {}, {}
         self.flips = set()
         self.pbar.config(maximum=len(self.names), value=0)
         self._set_busy(True)
@@ -313,6 +334,7 @@ class App:
                 elif kind == "reg":
                     self.regs[msg[1]] = msg[2]
                     self.cache.pop(msg[1], None)
+                    self.pcache.pop(msg[1], None)
                 elif kind == "error":
                     self.status(T(f"{msg[1]} 정합 실패: {msg[2]}", f"{msg[1]} registration failed: {msg[2]}"))
                 elif kind == "done":
@@ -336,6 +358,7 @@ class App:
                     nm, reg = msg[1], msg[2]
                     self.regs[nm] = reg
                     self.cache.pop(nm, None)
+                    self.pcache.pop(nm, None)
                     self.saved.pop(nm, None)
                     self.edits.pop(nm, None)          # 정합이 바뀌면 수동 수정 위치도 무효
                     self.status(T(f"{nm} 좌우 반전={reg['analysis']['flip']} 로 다시 정합했습니다 (수동 수정 초기화).",
@@ -383,11 +406,13 @@ class App:
         self.var_idx.set(str(idx + 1))
         self.lbl_name.config(text=nm)
         self.var_flip.set(nm in self.flips)
-        if nm in self.saved:                       # 이미 저장한 사진이면 그때 값으로
-            self.var_thr.set(self.saved[nm]["threshold"])
-            self.var_minarea.set(self.saved[nm]["min_area"])
-        elif fresh or self.var_auto_next.get():
-            self.var_thr.set(round(LM.auto_threshold(reg["warped"], self.tmask, self._k()), 1))
+        sv = self.saved.get(nm)
+        if sv and sv["method"] == self._method():   # 같은 방식으로 이미 저장한 사진이면 그때 값으로
+            self.var_thr.set(sv["threshold"])
+            self.var_minarea.set(sv["min_area"])
+            self.var_mindist.set(sv["min_dist"])
+        elif fresh or sv or self.var_auto_next.get():
+            self.var_thr.set(self._auto_thr(nm, reg))
         self.btn_next.config(text=T("저장 후 요약 ✔", "Save & summarize ✔") if idx == len(self.names) - 1
                              else T("저장 후 다음 ▶", "Save & next ▶"))
         self.show_original()
@@ -412,7 +437,52 @@ class App:
         try:
             return float(self.var_k.get())
         except (tk.TclError, ValueError):
-            return 4.0
+            return LM.default_k(self._method())
+
+    def _method(self):
+        return self.var_method.get()
+
+    def _mindist(self):
+        try:
+            return max(2, int(self.var_mindist.get()))
+        except (tk.TclError, ValueError):
+            return LM.PEAK_MIN_DIST
+
+    def _maps(self, nm, reg, method=None):
+        """(파란색 지수, 조직 영역, 점 중심 지도 또는 None) - 사진별로 한 번만 계산"""
+        if nm not in self.cache:
+            self.cache[nm] = (LM.blue_index(reg["warped"]), LM.valid_tissue(reg["warped"], self.tmask))
+        bidx, valid = self.cache[nm]
+        if (method or self._method()) != "peak":
+            return bidx, valid, None
+        if nm not in self.pcache:
+            self.pcache[nm] = LM.peak_map(reg["warped"], bidx=bidx)
+        return bidx, valid, self.pcache[nm]
+
+    def _auto_thr(self, nm, reg):
+        pmap = self._maps(nm, reg)[2]
+        return round(LM.auto_threshold(reg["warped"], self.tmask, self._k(), self._method(), pmap), 1)
+
+    def _param_text(self, method, min_area, min_dist):
+        return f"spacing {min_dist} px" if method == "peak" else f"min {min_area} px"
+
+    def _sync_method_widgets(self):
+        peak = self._method() == "peak"
+        self.spn_minarea.state(["disabled"] if peak else ["!disabled"])
+        self.spn_mindist.state(["!disabled"] if peak else ["disabled"])
+
+    def change_method(self):
+        """검출 방식을 바꾸면 그 방식의 k 기본값과 자동 임계값으로 다시 검출"""
+        self.var_k.set(LM.default_k(self._method()))
+        self._sync_method_widgets()
+        if self.names and self.regs:
+            nm, reg = self.current()
+            self.var_thr.set(self._auto_thr(nm, reg))
+            self.schedule_redraw()
+        self.status(T("검출 방식: 점 중심 (부드럽게 한 파란색 지수의 국소 최대)" if self._method() == "peak"
+                      else "검출 방식: 덩어리 (파란색 지수 임계값 위 영역)",
+                      "Detection method: spot centres (local maxima of the smoothed blue index)" if self._method() == "peak"
+                      else "Detection method: regions above the blue-index threshold"))
 
     def _minarea(self):
         try:
@@ -423,7 +493,7 @@ class App:
     def apply_auto(self):
         if self.names and self.regs:
             nm, reg = self.current()
-            self.var_thr.set(round(LM.auto_threshold(reg["warped"], self.tmask, self._k()), 1))
+            self.var_thr.set(self._auto_thr(nm, reg))
             self.schedule_redraw()
 
     def schedule_redraw(self):
@@ -434,17 +504,16 @@ class App:
 
     def detect_current(self):
         nm, reg = self.current()
-        if nm not in self.cache:
-            self.cache[nm] = (LM.blue_index(reg["warped"]), LM.valid_tissue(reg["warped"], self.tmask))
-        bidx, valid = self.cache[nm]
+        bidx, valid, pmap = self._maps(nm, reg)
         thr = float(self.var_thr.get())
-        blue = LM.detect_blue(reg["warped"], self.tmask, thr, self._minarea(), bidx, valid)
+        blue = LM.detect_blue(reg["warped"], self.tmask, thr, self._minarea(), bidx, valid, method=self._method(),
+                              min_dist=self._mindist(), pmap=pmap)
         ed = self.edits.get(nm)
         add = rem = None
         if ed:                                      # 최종 = (자동 검출 ∪ 수동 추가) − 수동 삭제
             add, rem = ed["add"], ed["rem"]
             blue = (blue | add) & ~rem
-        dots = LM.extract_dots(blue, bidx, reg, self.tpl, manual=add)
+        dots = LM.extract_dots(blue, bidx, reg, self.tpl, manual=add, pmap=pmap)
         return nm, reg, thr, blue, dots, add, rem
 
     def redraw_dots(self):
@@ -457,7 +526,8 @@ class App:
         self.ax_dot.clear()
         LM.plot_bluedots(self.ax_dot, self.tpl, self.tgrid, blue, dots,
                          under=reg["warped"] if self.var_under.get() else None,
-                         title=f"Threshold {thr:.0f}, min {self._minarea()} px  →  {len(dots)} spots"
+                         title=f"{self._method()}: threshold {thr:.0f}, "
+                               f"{self._param_text(self._method(), self._minarea(), self._mindist())}  →  {len(dots)} spots"
                                f"{f' ({n_man} manual)' if n_man else ''}"
                                f"{'   (saved)' if nm in self.saved else ''}",
                          added=add, removed=rem)
@@ -468,9 +538,7 @@ class App:
         if self.busy or not self.names or not self.regs or ev.inaxes is not self.ax_dot or ev.xdata is None:
             return
         nm, reg = self.current()
-        if nm not in self.cache:
-            self.cache[nm] = (LM.blue_index(reg["warped"]), LM.valid_tissue(reg["warped"], self.tmask))
-        bidx, valid = self.cache[nm]
+        bidx, valid, _ = self._maps(nm, reg)
         H, W = self.tmask.shape
         ed = self.edits.setdefault(nm, dict(add=np.zeros((H, W), bool), rem=np.zeros((H, W), bool), hist=[]))
         if ev.button == 1:                          # 왼쪽 클릭: 주변 파란 영역 추가
@@ -529,10 +597,12 @@ class App:
         stem = os.path.splitext(nm)[0]
         n_man = sum(d["source"] != "auto" for d in dots)
         LM.save_bluedots_png(os.path.join(self.out_dir, f"{stem}_bluedots.png"), self.tpl, self.tgrid, blue, dots,
-                             f"{fig_name(nm)}  (threshold {thr:.0f}, min {self._minarea()} px, {len(dots)} spots"
+                             f"{fig_name(nm)}  ({self._method()}, threshold {thr:.0f}, "
+                             f"{self._param_text(self._method(), self._minarea(), self._mindist())}, {len(dots)} spots"
                              f"{f', {n_man} manual' if n_man else ''})", added=add, removed=rem)
         Image.fromarray((blue * 255).astype(np.uint8)).save(os.path.join(self.out_dir, f"{stem}_bluemask.png"))
-        self.saved[nm] = dict(threshold=round(thr, 1), min_area=self._minarea(), blue=blue, dots=dots)
+        self.saved[nm] = dict(method=self._method(), threshold=round(thr, 1), min_area=self._minarea(),
+                              min_dist=self._mindist(), blue=blue, dots=dots)
         self.write_tables()
         return nm
 
@@ -544,11 +614,12 @@ class App:
                 continue
             s = self.saved[nm]
             reg = self.regs[nm]
-            rows += [dict(image=nm, threshold=s["threshold"], min_area=s["min_area"], **d) for d in s["dots"]]
+            prm = LM.method_params(s["method"], s["min_area"], s["min_dist"])
+            rows += [dict(image=nm, threshold=s["threshold"], **prm, **d) for d in s["dots"]]
             a = reg["analysis"]
             summ.append(dict(image=nm, flip=a["flip"], landmarks_ok=a["landmarks_ok"],
                              truncated=round(a["truncated"], 3), dice=round(reg["dice"], 3),
-                             threshold=s["threshold"], min_area=s["min_area"], n_dots=len(s["dots"]),
+                             **prm, threshold=s["threshold"], n_dots=len(s["dots"]),
                              n_manual=sum(d["source"] != "auto" for d in s["dots"]),
                              blue_area_tpl_px=int(s["blue"].sum())))
         LM.write_csv(os.path.join(self.out_dir, "blue_dots.csv"), rows, LM.DOT_FIELDS)
@@ -601,19 +672,22 @@ class App:
             if ok:
                 for nm in missing:
                     reg = self.regs[nm]
-                    thr = round(LM.auto_threshold(reg["warped"], self.tmask, self._k()), 1)
-                    bidx = LM.blue_index(reg["warped"])
-                    blue = LM.detect_blue(reg["warped"], self.tmask, thr, self._minarea(), bidx)
+                    bidx, valid, pmap = self._maps(nm, reg)
+                    thr = self._auto_thr(nm, reg)
+                    blue = LM.detect_blue(reg["warped"], self.tmask, thr, self._minarea(), bidx, valid,
+                                          method=self._method(), min_dist=self._mindist(), pmap=pmap)
                     ed = self.edits.get(nm)
                     if ed:
                         blue = (blue | ed["add"]) & ~ed["rem"]
-                    dots = LM.extract_dots(blue, bidx, reg, self.tpl, manual=ed["add"] if ed else None)
+                    dots = LM.extract_dots(blue, bidx, reg, self.tpl, manual=ed["add"] if ed else None, pmap=pmap)
                     stem = os.path.splitext(nm)[0]
                     LM.save_bluedots_png(os.path.join(self.out_dir, f"{stem}_bluedots.png"), self.tpl, self.tgrid,
-                                         blue, dots, f"{fig_name(nm)}  (adaptive threshold {thr:.0f}, {len(dots)} spots)")
+                                         blue, dots, f"{fig_name(nm)}  ({self._method()}, adaptive threshold {thr:.0f}, "
+                                                     f"{len(dots)} spots)")
                     Image.fromarray((blue * 255).astype(np.uint8)).save(
                         os.path.join(self.out_dir, f"{stem}_bluemask.png"))
-                    self.saved[nm] = dict(threshold=thr, min_area=self._minarea(), blue=blue, dots=dots)
+                    self.saved[nm] = dict(method=self._method(), threshold=thr, min_area=self._minarea(),
+                                          min_dist=self._mindist(), blue=blue, dots=dots)
         names = [n for n in self.names if n in self.saved]
         if not names:
             messagebox.showinfo(T("요약", "Summary"), T("저장된 사진이 없습니다.", "No saved photographs."))

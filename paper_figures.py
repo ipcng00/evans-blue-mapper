@@ -52,7 +52,8 @@ def save(fig, name):
 
 
 def label(ax, s, x=-0.02, y=1.02):
-    ax.text(x, y, s, transform=ax.transAxes, fontsize=9, fontweight="bold", va="bottom", ha="right")
+    """패널 글자: Scientific Reports 양식에 따라 굵은 소문자 (a, b, c ...)"""
+    ax.text(x, y, s.lower(), transform=ax.transAxes, fontsize=9, fontweight="bold", va="bottom", ha="right")
 
 
 def tpl_bg(tpl):
@@ -453,8 +454,12 @@ def fig5():
     real = pd.read_csv(os.path.join(RES, "spots_real.csv"))
     par = pd.read_csv(os.path.join(RES, "params.csv"))
     pose = pd.read_csv(os.path.join(RES, "pose.csv"))
-    fig = plt.figure(figsize=(FULL, 112 * MM))
-    gs = fig.add_gridspec(2, 3, hspace=0.6, wspace=0.55, left=0.07, right=0.97, top=0.95, bottom=0.1)
+    pk_dir = os.path.join(RES, "peak_detection")
+    has_peak = os.path.exists(os.path.join(pk_dir, "agreement.csv"))
+    fig = plt.figure(figsize=(FULL, (200 if has_peak else 112) * MM))
+    gs = fig.add_gridspec(3 if has_peak else 2, 3, hspace=0.45 if has_peak else 0.6, wspace=0.55, left=0.07,
+                          right=0.97, top=0.97 if has_peak else 0.95, bottom=0.05 if has_peak else 0.1,
+                          height_ratios=[1, 1, 1.45] if has_peak else None)
     ax = fig.add_subplot(gs[0, 0])
     g = sp[sp.gain == 1.0]
     setc = {"auto_k3": "#9ecae1", "auto_k4": "#08519c", "auto_k6": "#3182bd", "fixed_35": "#fdae6b",
@@ -549,7 +554,74 @@ def fig5():
     else:
         placeholder(ax, "Automatic vs. manual spot\nidentification (precision,\nrecall, count ICC;\ntwo blinded raters; pending)")
         label(ax, "F", x=-0.05)
+    if has_peak:
+        fig5_peak(fig, gs, pk_dir)
     save(fig, "Fig5")
+
+
+PEAK_SHOW = (4.0, 0, 1.5, 12)      # 예시 그림의 점 중심 설정 (전체 자료에서 가장 좋았던 설정 = 프로그램 기본값)
+
+
+def fig5_peak(fig, gs, pk_dir):
+    """Fig 5 셋째 줄: 덩어리 vs 점 중심 검출 예시(등쪽 사진)와 매칭 반경별 F1"""
+    from skimage import morphology
+    Z = np.load(os.path.join(pk_dir, "cache.npz"))
+    n = len({k.split("__")[0] for k in Z.files})
+    ids = [i for i in range(n) if str(Z[f"{i}__meta"][1]) == "dorsal"]
+    i = ids[1]
+    w, tm = Z[f"{i}__warped"], Z[f"{i}__tm"]
+    valid = LM.valid_tissue(w, tm)
+    m = (w[..., 3] > 127).astype(np.float32)
+    col = np.where(m > 0, LM.blue_index(w), 0)
+    v = col[valid]
+    med = np.median(v)
+    thr = max(LM.BLUE_MIN, med + 4 * np.median(np.abs(v - med)) * 1.4826)
+    blue = morphology.remove_small_objects(morphology.binary_opening(valid & (col > thr), morphology.disk(1)), 6)
+    pm = LM.peak_map(w, PEAK_SHOW[0])
+    P = LM.detect_peaks(pm, valid, LM.auto_threshold(w, tm, PEAK_SHOW[2], "peak", pm), PEAK_SHOW[3])
+    rgb = w[..., :3].copy()
+    rgb[w[..., 3] < 128] = 255
+    yy, xx = np.nonzero(w[..., 3] > 127)
+    R1, R2 = Z[f"{i}__pts_R1"], Z[f"{i}__pts_R2"]
+    sub = gs[2, 0:2].subgridspec(2, 1, hspace=0.18)
+    for c, (title, kind) in enumerate((("Component (threshold) detection", "comp"),
+                                       ("Spot-center (peak) detection", "peak"))):
+        ax = fig.add_subplot(sub[c, 0])
+        ax.imshow(rgb)
+        ax.scatter(R1[:, 0], R1[:, 1], s=16, facecolors="none", edgecolors="#ffd400", lw=0.7)
+        ax.scatter(R2[:, 0], R2[:, 1], s=16, facecolors="none", edgecolors="#ff00ff", lw=0.7)
+        if kind == "comp":
+            ax.contour(blue, [0.5], colors="red", linewidths=0.6)
+            nn = int(measure.label(blue).max())
+        else:
+            ax.scatter(P[:, 0], P[:, 1], s=22, marker="+", c="red", lw=0.9)
+            nn = len(P)
+        ax.set_xlim(xx.min() - 5, xx.max() + 5)
+        ax.set_ylim(yy.max() + 5, yy.min() - 5)
+        ax.axis("off")
+        ax.set_anchor("W")
+        ax.set_title(f"{title}: {nn} spots (rater 1: {len(R1)}, rater 2: {len(R2)})", fontsize=6.5, loc="left",
+                     x=0.04)
+        label(ax, "G" if kind == "comp" else "H", x=0.02)
+    ag = pd.read_csv(os.path.join(pk_dir, "agreement.csv"))
+    ax = fig.add_subplot(gs[2, 2])
+    x = np.arange(3)
+    for j, (name, lab, colr) in enumerate((("component (paper default)", "Component", "#bdbdbd"),
+                                           ("peak, nested CV", "Peak (nested CV)", "#2b8cbe"),
+                                           ("R1 vs R2", "Rater 2 vs. rater 1", "#31a354"))):
+        s_ = ag[ag.method == name].groupby("radius").f1
+        ax.bar(x + (j - 1) * 0.27, s_.mean().values, 0.27, color=colr, label=lab)
+        if name != "R1 vs R2":
+            for r_, xx_ in zip((4, 6, 8), x):
+                vals = ag[(ag.method == name) & (ag.radius == r_)].f1.values
+                ax.scatter([xx_ + (j - 1) * 0.27] * len(vals), vals, s=4, color="k", zorder=3, lw=0)
+    ax.set_xticks(x, ["4", "6", "8"])
+    ax.set_xlabel("Matching radius (template px)")
+    ax.set_ylabel("F1 score (one-to-one matching)")
+    ax.set_ylim(0, 0.75)
+    ax.legend(frameon=False, fontsize=5.5, loc="upper left")
+    ax.spines[["top", "right"]].set_visible(False)
+    label(ax, "I", x=-0.2)
 
 
 def fig6():
@@ -631,11 +703,12 @@ def main():
     global ROOT, RES, FIG
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
+    ap.add_argument("--fig-dir", default=None, help="그림 저장 폴더 (기본 <root>/figures)")
     ap.add_argument("figs", nargs="+")
     a = ap.parse_args()
     ROOT = a.root
     RES = os.path.join(ROOT, "results")
-    FIG = os.path.join(ROOT, "figures")
+    FIG = a.fig_dir or os.path.join(ROOT, "figures")
     for f in (FIGS if a.figs == ["all"] else a.figs):
         FIGS[f]()
 

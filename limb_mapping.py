@@ -43,6 +43,7 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage as ndi
 from scipy.interpolate import RBFInterpolator
 from skimage import draw, graph, measure, morphology, transform
+from skimage.feature import peak_local_max
 
 from limb_i18n import T, fig_name, view_en
 
@@ -69,6 +70,12 @@ TPL_LEN = 500                    # 템플릿에서 발끝~기시부 중점 거�
 GRID = 50                        # 템플릿 격자 간격(px)
 MARGIN = 75
 BLUE_MIN = 35                    # 파란색 지수(B - max(R,G))의 최소 임계값
+DOT_METHODS = ("component", "peak")  # 파란 점 검출 방식: 임계값 위 덩어리(연결 성분) / 점 중심(국소 최대)
+DOT_METHOD = "component"
+PEAK_SIGMA = 4.0                 # 점 중심: 파란색 지수를 조직 안에서 부드럽게 하는 가우시안 폭(px)
+PEAK_K = 1.5                     # 점 중심: 임계값 = 부드럽게 한 지도의 조직 중앙값 + k*MAD
+PEAK_MIN_DIST = 12               # 점 중심: 점 사이 최소 거리(템플릿 px)
+PEAK_RADIUS = 5                  # 점 중심: 점마다 표시·저장하는 영역의 최대 반경(px)
 IMG_EXT = (".png", ".tif", ".tiff", ".jpg", ".jpeg")
 
 
@@ -639,20 +646,73 @@ def valid_tissue(warped, tmask, erode=3):
     return ndi.binary_erosion((warped[..., 3] > 127) & tmask, iterations=erode)
 
 
-def auto_threshold(warped, tmask, k_mad=4.0):
-    """자동 임계값 = 조직 배경의 파란색 지수 중앙값 + k*MAD"""
-    v = blue_index(warped)[valid_tissue(warped, tmask)]
+def default_k(method=None):
+    """검출 방식별 자동 임계값 k 기본값"""
+    return PEAK_K if (method or DOT_METHOD) == "peak" else 4.0
+
+
+def peak_map(warped, sigma=PEAK_SIGMA, bidx=None):
+    """점 중심 검출용 지도: 파란색 지수를 조직 안에서만 가우시안(sigma)으로 평균 (가장자리 배경이 번지지 않게)"""
+    bidx = blue_index(warped) if bidx is None else bidx
+    m = (warped[..., 3] > 127).astype(np.float32)
+    x = np.where(m > 0, bidx, 0)
+    return ndi.gaussian_filter(x * m, sigma) / np.maximum(ndi.gaussian_filter(m, sigma), 1e-3)
+
+
+def auto_threshold(warped, tmask, k_mad=None, method=None, pmap=None):
+    """자동 임계값 = 조직 배경 중앙값 + k*MAD
+    component: 파란색 지수 기준 (최소 BLUE_MIN) / peak: 부드럽게 한 지도(peak_map) 기준 (최솟값 없음)"""
+    method = method or DOT_METHOD
+    k_mad = default_k(method) if k_mad is None else k_mad
+    valid = valid_tissue(warped, tmask)
+    if method == "peak":
+        pmap = peak_map(warped) if pmap is None else pmap
+        v = pmap[valid]
+    else:
+        v = blue_index(warped)[valid]
     if not len(v):
         return float(BLUE_MIN)
     med = np.median(v)
     mad = np.median(np.abs(v - med)) * 1.4826
-    return float(max(BLUE_MIN, med + k_mad * mad))
+    thr = med + k_mad * mad
+    return float(thr if method == "peak" else max(BLUE_MIN, thr))
 
 
-def detect_blue(warped, tmask, thr, min_area=4, bidx=None, valid=None):
-    """임계값 이상인 파란 영역 (정합된 그림 = 템플릿 좌표)"""
-    bidx = blue_index(warped) if bidx is None else bidx
+def detect_peaks(pmap, valid, thr, min_dist=PEAK_MIN_DIST):
+    """임계값 이상이면서 서로 min_dist px 이상 떨어진 국소 최대 (x, y)"""
+    p = peak_local_max(np.where(valid, pmap, -1e9), min_distance=max(1, int(min_dist)),
+                       threshold_abs=thr, exclude_border=False)
+    return p[:, ::-1].astype(float)
+
+
+def peak_regions(pmap, valid, peaks, thr, min_dist=PEAK_MIN_DIST):
+    """점마다 작은 영역: 점에서 반경 r 안, 임계값 이상이면서 점과 이어진 픽셀.
+    r < min_dist/2 이라 이웃한 점의 영역이 붙지 않음 -> 영역 하나 = 점 하나 (수동 수정·빈도 지도에 그대로 사용)"""
+    H, W = pmap.shape
+    r = int(min(PEAK_RADIUS, max(1, (int(min_dist) - 2) // 2)))
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    disk_ = yy ** 2 + xx ** 2 <= r ** 2
+    out = np.zeros((H, W), bool)
+    for x, y in np.round(peaks).astype(int):
+        y0, x0 = y - r, x - r
+        sl = (slice(max(0, y0), min(H, y + r + 1)), slice(max(0, x0), min(W, x + r + 1)))
+        d = disk_[sl[0].start - y0:sl[0].stop - y0, sl[1].start - x0:sl[1].stop - x0]
+        cand = d & valid[sl] & (pmap[sl] >= thr)
+        lab = measure.label(cand)
+        out[sl] |= lab == lab[y - sl[0].start, x - sl[1].start]
+    return out
+
+
+def detect_blue(warped, tmask, thr, min_area=4, bidx=None, valid=None, method=None, min_dist=PEAK_MIN_DIST,
+                pmap=None):
+    """파란 점 영역 (정합된 그림 = 템플릿 좌표)
+    component: 임계값 이상인 파란 영역 (열림 연산 후 min_area 보다 작은 것 제외)
+    peak     : 점 중심(국소 최대)마다 작은 영역 (thr 는 peak_map 기준, min_area 는 쓰지 않음)"""
     valid = valid_tissue(warped, tmask) if valid is None else valid
+    if (method or DOT_METHOD) == "peak":
+        pmap = peak_map(warped, bidx=bidx) if pmap is None else pmap
+        return peak_regions(pmap, valid, detect_peaks(pmap, valid, thr, min_dist), thr, min_dist)
+    bidx = blue_index(warped) if bidx is None else bidx
     blue = valid & (bidx > thr)
     blue = morphology.binary_opening(blue, morphology.disk(1))
     return morphology.remove_small_objects(blue, max(1, int(min_area)))
@@ -709,9 +769,10 @@ def component_at(mask, x, y, snap=4):
     return lab == lab[yy[k] + y0, xx[k] + x0]
 
 
-def extract_dots(blue, bidx, reg, tpl, manual=None):
+def extract_dots(blue, bidx, reg, tpl, manual=None, pmap=None):
     """파란 영역(연결 성분)별 중심 좌표: 템플릿 좌표 + 원본 사진 좌표 + 격자 셀
-    manual: 수동으로 추가한 영역 마스크 (source 열에 auto / manual / auto+manual 표시)"""
+    manual: 수동으로 추가한 영역 마스크 (source 열에 auto / manual / auto+manual 표시)
+    pmap  : 주면(점 중심 방식) 영역의 무게중심 대신 그 영역에서 pmap 이 가장 큰 곳을 점 중심으로"""
     P_tpl = np.array(tpl["points"])
     lm = tpl["landmarks"]
     tip = P_tpl[lm["tip"]]
@@ -720,6 +781,8 @@ def extract_dots(blue, bidx, reg, tpl, manual=None):
     dots = []
     for i, p in enumerate(measure.regionprops(measure.label(blue), intensity_image=bidx)):
         yt, xt = p.centroid
+        if pmap is not None:
+            yt, xt = (float(v) for v in p.coords[np.argmax(pmap[p.coords[:, 0], p.coords[:, 1]])])
         r_, c_ = int(round(yt)), int(round(xt))
         src = "auto"
         if manual is not None:
@@ -735,7 +798,7 @@ def extract_dots(blue, bidx, reg, tpl, manual=None):
     return dots
 
 
-DOT_FIELDS = ["image", "threshold", "min_area", "dot_id", "source", "area_tpl_px", "mean_blue_index",
+DOT_FIELDS = ["image", "method", "threshold", "min_area", "min_dist", "dot_id", "source", "area_tpl_px", "mean_blue_index",
               "x_tpl", "y_tpl", "x_rel", "y_rel", "grid_cell", "x_orig", "y_orig"]
 
 
@@ -866,8 +929,17 @@ def registered_dir(folder):
     return os.path.normpath(os.path.abspath(folder)) + "_registered"
 
 
-def register_folder(folder, view=None, flip_names=(), sigma=6.0, common=0.5, k_mad=4.0, min_area=4):
-    """명령줄용: 폴더 전체를 정합하고 자동 임계값으로 파란 점까지 저장"""
+def method_params(method, min_area, min_dist):
+    """CSV 에 남길 검출 설정 (방식에 해당하지 않는 값은 빈칸)"""
+    peak = method == "peak"
+    return dict(method=method, min_area="" if peak else min_area, min_dist=min_dist if peak else "")
+
+
+def register_folder(folder, view=None, flip_names=(), sigma=6.0, common=0.5, k_mad=None, min_area=4, method=None,
+                    min_dist=PEAK_MIN_DIST):
+    """명령줄용: 폴더 전체를 정합하고 자동 임계값으로 파란 점까지 저장 (method: component / peak)"""
+    method = method or DOT_METHOD
+    prm = method_params(method, min_area, min_dist)
     view = view or detect_view(folder)
     tpl = load_template(view)
     tmask = template_mask(tpl)
@@ -880,18 +952,19 @@ def register_folder(folder, view=None, flip_names=(), sigma=6.0, common=0.5, k_m
         reg = register_image(os.path.join(folder, nm), tpl, tmask, flip_toggle=nm in flip_names)
         stem = os.path.splitext(nm)[0]
         Image.fromarray(reg["warped"]).save(os.path.join(out, f"{stem}_registered.png"))
-        thr = auto_threshold(reg["warped"], tmask, k_mad)
         bidx = blue_index(reg["warped"])
-        blue = detect_blue(reg["warped"], tmask, thr, min_area, bidx)
-        dots = extract_dots(blue, bidx, reg, tpl)
+        pmap = peak_map(reg["warped"], bidx=bidx) if method == "peak" else None
+        thr = auto_threshold(reg["warped"], tmask, k_mad, method, pmap)
+        blue = detect_blue(reg["warped"], tmask, thr, min_area, bidx, method=method, min_dist=min_dist, pmap=pmap)
+        dots = extract_dots(blue, bidx, reg, tpl, pmap=pmap)
         Image.fromarray((blue * 255).astype(np.uint8)).save(os.path.join(out, f"{stem}_bluemask.png"))
         save_bluedots_png(os.path.join(out, f"{stem}_bluedots.png"), tpl, tgrid, blue, dots,
-                          f"{fig_name(nm)}  (threshold {thr:.0f}, {len(dots)} spots)")
-        rows += [dict(image=nm, threshold=round(thr, 1), min_area=min_area, **d) for d in dots]
+                          f"{fig_name(nm)}  ({method}, threshold {thr:.0f}, {len(dots)} spots)")
+        rows += [dict(image=nm, threshold=round(thr, 1), **prm, **d) for d in dots]
         a = reg["analysis"]
         summ.append(dict(image=nm, flip=a["flip"], landmarks_ok=a["landmarks_ok"],
                          truncated=round(a["truncated"], 3), dice=round(reg["dice"], 3),
-                         threshold=round(thr, 1), min_area=min_area, n_dots=len(dots),
+                         **prm, threshold=round(thr, 1), n_dots=len(dots),
                          blue_area_tpl_px=int(blue.sum())))
         warped.append(reg["warped"])
         masks.append(blue)
@@ -900,7 +973,7 @@ def register_folder(folder, view=None, flip_names=(), sigma=6.0, common=0.5, k_m
     write_csv(os.path.join(out, "summary.csv"), summ, list(summ[0].keys()))
     save_overview(os.path.join(out, "_overview_registered.png"), tpl, names, warped, [s_["dice"] for s_ in summ])
     save_frequency(out, tpl, names, masks, rows, sigma, common)
-    print(f"[register] {folder} ({view}) -> {out}")
+    print(f"[register] {folder} ({view}, {method}) -> {out}")
     return out
 
 
@@ -923,14 +996,18 @@ def main():
     r.add_argument("--flip", nargs="*", default=[], help="좌우 반전(미러링)해서 정합할 파일 이름")
     r.add_argument("--sigma", type=float, default=6.0, help="빈도 지도용 번짐 정도(px, 0=없음)")
     r.add_argument("--common", type=float, default=0.5, help="공통 영역 기준 비율")
-    r.add_argument("--k-mad", type=float, default=4.0,
-                   help="파란 점 임계값 = 조직 중앙값 + k*MAD (작을수록 옅은 점까지 검출)")
+    r.add_argument("--method", choices=DOT_METHODS, default=DOT_METHOD,
+                   help="파란 점 검출 방식: component = 임계값 위 덩어리(논문 기본), peak = 점 중심(국소 최대)")
+    r.add_argument("--k-mad", type=float, default=None,
+                   help=f"파란 점 임계값 = 조직 중앙값 + k*MAD (작을수록 옅은 점까지 검출; 기본 component 4, peak {PEAK_K})")
+    r.add_argument("--min-dist", type=float, default=PEAK_MIN_DIST, help="peak 방식: 점 사이 최소 거리(템플릿 px)")
     a = ap.parse_args()
     if a.cmd == "template":
         for v in a.view:
             build_template(v, a.max_trunc, "dtw" if a.dtw else "arc")
     else:
-        register_folder(a.folder, a.view, set(a.flip), a.sigma, a.common, a.k_mad)
+        register_folder(a.folder, a.view, set(a.flip), a.sigma, a.common, a.k_mad, method=a.method,
+                        min_dist=a.min_dist)
 
 
 if __name__ == "__main__":
